@@ -13,7 +13,9 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from evidence import sign
@@ -26,6 +28,24 @@ class StopEpisode(BaseException):
 
 class InfrastructureFailure(BaseException):
     pass
+
+
+@contextmanager
+def model_options(model):
+    """Apply the same Luna sampling policy to the isolated upstream loop on either side."""
+    if model not in ("gpt-6-luna", "openai/gpt-6-luna"):
+        yield
+        return
+
+    import litellm
+
+    # Luna's default reasoning mode rejects the upstream temperature.
+    original = litellm.acompletion
+    litellm.acompletion = partial(original, reasoning_effort="none")
+    try:
+        yield
+    finally:
+        litellm.acompletion = original
 
 
 @dataclass(frozen=True)
@@ -54,6 +74,7 @@ class Session:
         self.restored_from_state = None
         self.steps = 0
         self.completed = False
+        self.budget_exhausted_at_step = None
         self.checkpoint_index = 0
         self.error = None
         self.trace = []
@@ -113,6 +134,7 @@ class Session:
             "checkpoint_count": checkpoints,
             "score": int(self.completed) if checkpoints and not self.error else None,
             "metric": "final_checkpoint_completion",
+            "budget_exhausted_at_step": self.budget_exhausted_at_step,
             "cost_usd": self.agent.llm_client.get_total_cost() if self.agent else 0,
             "status": status or ("finished" if self.finished else "running"),
             "error": self.error,
@@ -576,6 +598,7 @@ class Session:
             "error": self.error,
             "video_error": self.video.error if self.video else None,
             "model": self.effective_model if self.started else None,
+            "budget_exhausted_at_step": self.budget_exhausted_at_step,
             "cost": self.agent.llm_client.get_total_cost() if self.agent else 0,
         }
         key = (self.root / "result.key").read_text()
@@ -596,6 +619,23 @@ class Session:
             )
         )
         actions_temporary.replace(self.state_dir / "actions.json")
+
+    async def observe_response(self, generate, client, *args, **kwargs):
+        # Pinned upstream checks this strict inequality BEFORE the provider call.
+        # A successful final request can overshoot without losing its action.
+        over_budget = client.total_cost > client.max_cost
+        text = await generate(client, *args, **kwargs)
+        if over_budget and text.startswith("Error: Maximum cost limit ("):
+            if self.budget_exhausted_at_step is None:
+                self.budget_exhausted_at_step = self.steps + 1
+                self.log_progress("budget_exhausted", force=True)
+            # Both upstream parsers already convert this response to a no-op.
+            return text
+        if text.startswith("Error:"):
+            raise InfrastructureFailure(
+                "Upstream model client failed; inspect private model logs"
+            )
+        return text
 
     def install_observers(self):
         import ast
@@ -782,13 +822,9 @@ class Session:
         original_response = LLMClient.generate_response
 
         async def response(client, *args, **kwargs):
-            text = await original_response(client, *args, **kwargs)
-            if text.startswith("Error:"):
-                # Preserve model parsing; do not turn provider outages into scores.
-                raise InfrastructureFailure(
-                    "Upstream model client failed; inspect private model logs"
-                )
-            return text
+            return await session.observe_response(
+                original_response, client, *args, **kwargs
+            )
 
         LLMClient.generate_response = response
 
@@ -889,14 +925,15 @@ class Session:
                 )
             )
             self.install_observers()
-            if args.emulator == "gba":
-                from src.run_vgbench_gb import run_gba_emulator
+            with model_options(self.effective_model):
+                if args.emulator == "gba":
+                    from src.run_vgbench_gb import run_gba_emulator
 
-                asyncio.run(run_gba_emulator(args))
-            else:
-                from src.run_vgbench_dos import run_dos_emulator
+                    asyncio.run(run_gba_emulator(args))
+                else:
+                    from src.run_vgbench_dos import run_dos_emulator
 
-                asyncio.run(run_dos_emulator(args))
+                    asyncio.run(run_dos_emulator(args))
             if self.steps != self.settings["max_steps"]:
                 raise InfrastructureFailure(
                     "Upstream loop exited before the configured step budget"

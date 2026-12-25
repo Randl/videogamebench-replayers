@@ -490,3 +490,71 @@ def test_pointer_bounds_inspection_does_not_execute_inputs(session, bounds):
             await asyncio.wait_for(task, 1)
 
     asyncio.run(run())
+
+
+def test_cost_limit_is_a_scored_noop_and_provider_failures_still_fail(session):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from videogamebench_replayers.runtime.session import InfrastructureFailure
+
+    session.settings["mode"] = "lite"
+    session.manifest.update(identity="id", task_id="test")
+    (session.root / "result.key").write_text("secret")
+    session.completed = True
+    session.steps = 4
+    client = SimpleNamespace(total_cost=1.0, max_cost=1.0)
+    client.get_total_cost = lambda: client.total_cost
+    session.agent = SimpleNamespace(llm_client=client)
+
+    async def last_action(client):
+        client.total_cost += 0.25
+        return "valid action"
+
+    assert asyncio.run(session.observe_response(last_action, client)) == "valid action"
+    assert session.budget_exhausted_at_step is None
+    message = "Error: Maximum cost limit ($1.0) exceeded. Total cost: $1.25"
+    for step in (5, 6):
+        session.steps = step
+        assert (
+            asyncio.run(
+                session.observe_response(AsyncMock(return_value=message), client)
+            )
+            == message
+        )
+    session.save("completed")
+    result = json.loads((session.state_dir / "result.json").read_text())["payload"]
+    assert result["completion"] == 1
+    assert result["cost"] == 1.25
+    assert result["budget_exhausted_at_step"] == 6
+    assert len((session.state_dir / "progress.jsonl").read_text().splitlines()) == 1
+    with pytest.raises(InfrastructureFailure):
+        asyncio.run(
+            session.observe_response(
+                AsyncMock(return_value="Error: provider unavailable"), client
+            )
+        )
+    client.total_cost = 0
+    with pytest.raises(InfrastructureFailure):
+        asyncio.run(session.observe_response(AsyncMock(return_value=message), client))
+
+
+def test_luna_sampling_is_scoped_to_its_episode(session, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from videogamebench_replayers.runtime.session import model_options
+
+    def request(**kwargs):
+        return kwargs
+
+    client = SimpleNamespace(acompletion=request)
+    monkeypatch.setitem(sys.modules, "litellm", client)
+    with model_options("gpt-6-luna"):
+        assert client.acompletion(temperature=0.7) == {
+            "temperature": 0.7,
+            "reasoning_effort": "none",
+        }
+    with model_options("other"):
+        assert client.acompletion is request
